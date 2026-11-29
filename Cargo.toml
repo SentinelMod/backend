@@ -26,7 +26,7 @@ strum = "0.24"
 strum_macros = "0.24"
 rand = "0.8"
 axum = "0.6"
-axum-macros = "0.3"
+axum-macros = "0.5"
 nonmax = "0.5"
 tower-http = { version = "0.3", features = ["cors"] }
 
