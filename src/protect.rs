@@ -82,7 +82,7 @@ pub async fn alert(bot: Bot<'_>, settings: &GuildSettings, guild_id: GuildId, ti
     let link = dashboard_link(guild_id, tab);
     let embed = CreateEmbed::new()
         .title(title.to_string())
-        .description(format!("{}\n\n[Open in dashboard]({})", body, link))
+        .description(format!("{}\n\n[Open in dashboard]({})", body, &link))
         .color(ALERT_COLOR)
         .footer(serenity::all::CreateEmbedFooter::new(bot.guild_name(guild_id)))
         .timestamp(Timestamp::now());
@@ -97,6 +97,19 @@ pub async fn alert(bot: Bot<'_>, settings: &GuildSettings, guild_id: GuildId, ti
         if let Err(e) = channel_id.send_message(bot.http, message).await {
             log::warn!("could not send alert to log channel: {}", e);
         }
+    }
+
+    if let Some(url) = settings.alert_webhook_url.clone() {
+        crate::webhooks::spawn_send(
+            url,
+            crate::webhooks::Alert {
+                title: title.to_string(),
+                body: body.to_string(),
+                guild_id: guild_id.to_string(),
+                guild_name: bot.guild_name(guild_id),
+                link,
+            },
+        );
     }
 
     if settings.alert_dm_owner {
@@ -305,6 +318,12 @@ pub async fn guard_member_roles(bot: Bot<'_>, pool: &PgPool, guild_id: GuildId, 
         .flatten()
         .collect();
 
+    if added.is_empty() {
+        return false;
+    }
+    // Responder roles can end lockdowns, so handing one out is as sensitive as
+    // granting a dangerous permission.
+    let responder_roles = crate::access::responder_roles(pool, guild_id).await;
     let dangerous: Vec<RoleId> = bot
         .cache
         .guild(guild_id)
@@ -312,7 +331,9 @@ pub async fn guard_member_roles(bot: Bot<'_>, pool: &PgPool, guild_id: GuildId, 
             added
                 .iter()
                 .copied()
-                .filter(|id| g.roles.get(id).map_or(false, |r| !(r.permissions & guarded_permissions()).is_empty()))
+                .filter(|id| {
+                    responder_roles.contains(id) || g.roles.get(id).map_or(false, |r| !(r.permissions & guarded_permissions()).is_empty())
+                })
                 .collect()
         })
         .unwrap_or_default();
@@ -358,6 +379,8 @@ pub fn permission_names(perms: Permissions) -> String {
         (Permissions::KICK_MEMBERS, "Kick Members"),
         (Permissions::MANAGE_WEBHOOKS, "Manage Webhooks"),
         (Permissions::MENTION_EVERYONE, "Mention Everyone"),
+        (Permissions::MODERATE_MEMBERS, "Moderate Members"),
+        (Permissions::VIEW_AUDIT_LOG, "View Audit Log"),
     ];
     names.iter().filter(|(p, _)| perms.contains(*p)).map(|(_, n)| *n).collect::<Vec<_>>().join(", ")
 }
@@ -368,23 +391,27 @@ pub struct LockdownStatus {
     pub started_at: Option<String>,
     pub started_by: Option<String>,
     pub roles_locked: usize,
+    /// Set while a two-person end is waiting for a second responder.
+    pub end_requested_by: Option<String>,
 }
 
 pub async fn lockdown_status(pool: &PgPool, guild_id: GuildId) -> ServiceResult<LockdownStatus> {
-    let row: Option<(DateTime<Utc>, String, serde_json::Value)> =
-        sqlx::query_as("SELECT started_at, started_by, removed_permissions FROM lockdowns WHERE guild_id = $1")
-            .bind(guild_id.to_string())
-            .fetch_optional(pool)
-            .await?;
+    let row: Option<(DateTime<Utc>, String, serde_json::Value, Option<String>, Option<DateTime<Utc>>)> = sqlx::query_as(
+        "SELECT started_at, started_by, removed_permissions, end_requested_by, end_requested_at FROM lockdowns WHERE guild_id = $1",
+    )
+    .bind(guild_id.to_string())
+    .fetch_optional(pool)
+    .await?;
 
     Ok(match row {
-        Some((started_at, started_by, removed)) => LockdownStatus {
+        Some((started_at, started_by, removed, requested_by, requested_at)) => LockdownStatus {
             active: true,
             started_at: Some(started_at.to_rfc3339()),
             started_by: Some(started_by),
             roles_locked: removed.as_object().map_or(0, |m| m.len()),
+            end_requested_by: requested_by.filter(|_| requested_at.map_or(false, request_is_fresh)),
         },
-        None => LockdownStatus { active: false, started_at: None, started_by: None, roles_locked: 0 },
+        None => LockdownStatus { active: false, started_at: None, started_by: None, roles_locked: 0, end_requested_by: None },
     })
 }
 
@@ -414,6 +441,57 @@ async fn set_invites_paused(guild_id: GuildId, paused: bool) -> bool {
 pub struct LockdownReport {
     pub roles_changed: usize,
     pub invites_paused: bool,
+    /// True when the request is waiting for a second responder and nothing changed yet.
+    #[serde(default)]
+    pub pending: bool,
+}
+
+/// How long a request to end a lockdown waits for a second person.
+pub const END_REQUEST_SECS: i64 = 15 * 60;
+
+fn request_is_fresh(at: DateTime<Utc>) -> bool {
+    (Utc::now() - at).num_seconds() < END_REQUEST_SECS
+}
+
+/// Ends a lockdown, or records a request when the server requires two people.
+/// The owner always ends it directly; anyone else needs a second admin or
+/// responder to run the same command within 15 minutes.
+pub async fn request_lockdown_end(bot: Bot<'_>, pool: &PgPool, guild_id: GuildId, by: UserId, source: &str) -> ServiceResult<LockdownReport> {
+    let settings = service::settings(pool, guild_id).await?;
+    if !settings.lockdown_two_person || Some(by) == bot.owner(guild_id) {
+        return lockdown_end(bot, pool, guild_id, by, source).await;
+    }
+
+    let row: Option<(Option<String>, Option<DateTime<Utc>>)> =
+        sqlx::query_as("SELECT end_requested_by, end_requested_at FROM lockdowns WHERE guild_id = $1")
+            .bind(guild_id.to_string())
+            .fetch_optional(pool)
+            .await?;
+    let (requested_by, requested_at) = row.ok_or(ServiceError::Invalid("This server is not in lockdown".into()))?;
+
+    match (requested_by, requested_at) {
+        (Some(first), Some(at)) if request_is_fresh(at) && first != by.to_string() => {
+            service::record_audit(pool, guild_id, by, source, "lockdown_end_confirmed", &format!("<@{}> confirmed <@{}>'s request to end the lockdown", by, first)).await;
+            lockdown_end(bot, pool, guild_id, by, source).await
+        }
+        (Some(first), Some(at)) if request_is_fresh(at) && first == by.to_string() => Err(ServiceError::Invalid(
+            "You already asked to end the lockdown. Another admin or responder has to confirm it within 15 minutes.".into(),
+        )),
+        _ => {
+            sqlx::query("UPDATE lockdowns SET end_requested_by = $2, end_requested_at = NOW() WHERE guild_id = $1")
+                .bind(guild_id.to_string())
+                .bind(by.to_string())
+                .execute(pool)
+                .await?;
+            let detail = format!(
+                "<@{}> asked to end the lockdown. This server needs two people to end a lockdown, so another admin or responder has to run `/lockdown end` or confirm on the dashboard within 15 minutes.",
+                by
+            );
+            service::record_audit(pool, guild_id, by, source, "lockdown_end_requested", &detail).await;
+            alert(bot, &settings, guild_id, "Lockdown end requested", &detail, "overview").await;
+            Ok(LockdownReport { roles_changed: 0, invites_paused: true, pending: true })
+        }
+    }
 }
 
 pub async fn lockdown_start(bot: Bot<'_>, pool: &PgPool, guild_id: GuildId, by: UserId, source: &str) -> ServiceResult<LockdownReport> {
@@ -482,7 +560,7 @@ pub async fn lockdown_start(bot: Bot<'_>, pool: &PgPool, guild_id: GuildId, by: 
         alert(bot, &settings, guild_id, "Lockdown started", &detail, "overview").await;
     }
 
-    Ok(LockdownReport { roles_changed: removed.len(), invites_paused })
+    Ok(LockdownReport { roles_changed: removed.len(), invites_paused, pending: false })
 }
 
 pub async fn lockdown_end(bot: Bot<'_>, pool: &PgPool, guild_id: GuildId, by: UserId, source: &str) -> ServiceResult<LockdownReport> {
@@ -527,7 +605,7 @@ pub async fn lockdown_end(bot: Bot<'_>, pool: &PgPool, guild_id: GuildId, by: Us
         alert(bot, &settings, guild_id, "Lockdown lifted", &detail, "overview").await;
     }
 
-    Ok(LockdownReport { roles_changed: restored, invites_paused: !invites_resumed })
+    Ok(LockdownReport { roles_changed: restored, invites_paused: !invites_resumed, pending: false })
 }
 
 pub async fn guard_webhook(bot: Bot<'_>, pool: &PgPool, guild_id: GuildId, actor: UserId, webhook_id: u64) {
@@ -610,5 +688,115 @@ pub async fn maybe_auto_lockdown(bot: Bot<'_>, pool: &PgPool, guild_id: GuildId)
     log::warn!("Auto-lockdown triggered in {} ({} incidents)", guild_id, count);
     if let Err(e) = lockdown_start(bot, pool, guild_id, bot.me(), "lockdown").await {
         log::error!("auto-lockdown failed in {}: {}", guild_id, e);
+    }
+}
+
+/// What Sentinel did for a hit, read back from the outcome text it stored.
+#[derive(Debug, PartialEq, Eq)]
+enum Applied {
+    Banned,
+    TimedOut,
+    Quarantined,
+    Kicked,
+    Nothing,
+}
+
+fn applied(action_taken: &str) -> Applied {
+    if action_taken.starts_with("Banned") {
+        Applied::Banned
+    } else if action_taken.starts_with("Timed out") {
+        Applied::TimedOut
+    } else if action_taken.starts_with("Quarantined") && !action_taken.contains("no roles") {
+        Applied::Quarantined
+    } else if action_taken.starts_with("Kicked") {
+        Applied::Kicked
+    } else {
+        Applied::Nothing
+    }
+}
+
+/// Undoes Sentinel's response to a limit hit: unbans, lifts the timeout or gives
+/// back the quarantined roles. Returns a sentence describing what happened.
+pub async fn release_hit(bot: Bot<'_>, pool: &PgPool, guild_id: GuildId, hit_id: &str, by: UserId, source: &str) -> ServiceResult<String> {
+    let row: Option<(String, Option<String>, bool, Option<DateTime<Utc>>)> =
+        sqlx::query_as("SELECT user_id, action_taken, dry_run, released_at FROM past_hit_limits WHERE guild_id = $1 AND id = $2")
+            .bind(guild_id.to_string())
+            .bind(hit_id)
+            .fetch_optional(pool)
+            .await?;
+    let (user_id, action_taken, dry_run, released_at) = row.ok_or(ServiceError::NotFound("That hit was not found"))?;
+    if dry_run {
+        return Err(ServiceError::Invalid("That was a dry run, so Sentinel did not do anything to undo".into()));
+    }
+    if released_at.is_some() {
+        return Err(ServiceError::Invalid("That hit has already been released".into()));
+    }
+    let user: UserId = user_id.parse().map_err(|_| ServiceError::Invalid("Stored user id is invalid".into()))?;
+    let refused = |e: serenity::Error| ServiceError::Invalid(format!("Discord refused the change: {}", e));
+
+    let outcome = match applied(action_taken.as_deref().unwrap_or_default()) {
+        Applied::Banned => {
+            guild_id.unban(bot.http, user, Some("Sentinel: hit released")).await.map_err(refused)?;
+            "Unbanned. They need a new invite to rejoin.".to_string()
+        }
+        Applied::TimedOut => {
+            guild_id
+                .edit_member(bot.http, user, EditMember::new().enable_communication().audit_log_reason("Sentinel: hit released"))
+                .await
+                .map_err(refused)?;
+            "Timeout lifted.".to_string()
+        }
+        Applied::Quarantined => {
+            let quarantine: Option<(String,)> =
+                sqlx::query_as("SELECT id FROM quarantines WHERE guild_id = $1 AND hit_id = $2 AND restored_at IS NULL")
+                    .bind(guild_id.to_string())
+                    .bind(hit_id)
+                    .fetch_optional(pool)
+                    .await?;
+            let (quarantine_id,) = quarantine.ok_or(ServiceError::Invalid("Their roles were already given back".into()))?;
+            let restored = restore_quarantine(bot, pool, guild_id, &quarantine_id, by).await?;
+            format!("Gave back {} role{}.", restored, if restored == 1 { "" } else { "s" })
+        }
+        Applied::Kicked => {
+            return Err(ServiceError::Invalid("They were kicked, so there is nothing to undo. Send them a new invite if they should come back.".into()))
+        }
+        Applied::Nothing => return Err(ServiceError::Invalid("Sentinel did not take any action for this hit, so there is nothing to undo".into())),
+    };
+
+    sqlx::query("UPDATE past_hit_limits SET released_at = NOW(), released_by = $3 WHERE guild_id = $1 AND id = $2")
+        .bind(guild_id.to_string())
+        .bind(hit_id)
+        .bind(by.to_string())
+        .execute(pool)
+        .await?;
+
+    let detail = format!("<@{}> released <@{}>'s limit hit. {}", by, user, outcome);
+    service::record_audit(pool, guild_id, by, source, "hit_released", &detail).await;
+    if let Ok(settings) = service::settings(pool, guild_id).await {
+        notice(bot, &settings, guild_id, "Limit hit released", &detail, "hits").await;
+    }
+    Ok(outcome)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_back_the_applied_response() {
+        assert_eq!(applied("Banned"), Applied::Banned);
+        assert_eq!(applied("Timed out for 1 hour"), Applied::TimedOut);
+        assert_eq!(applied("Quarantined: removed 3 roles"), Applied::Quarantined);
+        assert_eq!(applied("Quarantined (no roles to remove)"), Applied::Nothing);
+        assert_eq!(applied("Kicked"), Applied::Kicked);
+        assert_eq!(applied("Ban failed: Missing Permissions"), Applied::Nothing);
+        assert_eq!(applied("Alert sent"), Applied::Nothing);
+        assert_eq!(applied("Skipped: Sentinel's role is not above this member"), Applied::Nothing);
+    }
+
+    #[test]
+    fn end_requests_expire() {
+        assert!(request_is_fresh(Utc::now()));
+        assert!(!request_is_fresh(DateTime::<Utc>::from_timestamp(Utc::now().timestamp() - END_REQUEST_SECS - 1, 0).unwrap()));
     }
 }

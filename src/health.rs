@@ -65,6 +65,12 @@ fn needs(settings: &service::GuildSettings, actions: &[String]) -> Vec<Need> {
     if settings.guard_vanity {
         list.push(need(Permissions::MANAGE_ROLES, "Manage Roles", "the vanity guard", Level::Error));
     }
+    if settings.guard_self {
+        list.push(need(Permissions::MANAGE_ROLES, "Manage Roles", "the self-protection guard", Level::Warn));
+    }
+    if settings.guard_automod && (settings.antiscam_links || settings.antiscam_mentions || settings.antiscam_everyone || settings.antiscam_invites) {
+        list.push(need(Permissions::MANAGE_GUILD, "Manage Server", "the AutoMod rule guard", Level::Warn));
+    }
     if settings.auto_lockdown {
         list.push(need(Permissions::MANAGE_ROLES, "Manage Roles", "auto-lockdown", Level::Error));
         list.push(need(Permissions::MANAGE_GUILD, "Manage Server", "pausing invites during a lockdown", Level::Warn));
@@ -158,11 +164,11 @@ pub async fn check(bot: Bot<'_>, pool: &PgPool, guild_id: GuildId) -> ServiceRes
     let log_channel = settings.logs_channel_id.as_deref().and_then(|id| id.parse::<ChannelId>().ok());
 
     let me = bot.me();
-    let view = {
+    let (view, hygiene) = {
         let guild = bot.cache.guild(guild_id).ok_or(ServiceError::NotFound("Sentinel is not in this server"))?;
-        view(&guild, me, log_channel, &whitelisted)
-    }
-    .ok_or(ServiceError::NotFound("Sentinel's member data is not cached yet, try again in a minute"))?;
+        (view(&guild, me, log_channel, &whitelisted), hygiene(&guild, me))
+    };
+    let view = view.ok_or(ServiceError::NotFound("Sentinel's member data is not cached yet, try again in a minute"))?;
 
     let mut checks = vec![];
 
@@ -227,6 +233,17 @@ pub async fn check(bot: Bot<'_>, pool: &PgPool, guild_id: GuildId) -> ServiceRes
         });
     }
 
+    checks.extend(hygiene);
+
+    if setup && !settings.guard_self {
+        checks.push(Check {
+            level: Level::Warn,
+            title: "Self-protection is off".into(),
+            detail: "A nuke usually starts by stripping the security bot's roles. Turn on the self-protection guard so Sentinel quarantines whoever tries.".into(),
+            tab: Some("settings"),
+        });
+    }
+
     if let Some(error) = antiscam.error {
         checks.push(Check { level: Level::Error, title: "Anti-scam rules are out of sync".into(), detail: error, tab: Some("settings") });
     }
@@ -237,6 +254,84 @@ pub async fn check(bot: Bot<'_>, pool: &PgPool, guild_id: GuildId) -> ServiceRes
         checks.push(Check { level: Level::Ok, title: "Everything looks good".into(), detail: "Sentinel has what it needs for every feature you have turned on.".into(), tab: None });
     }
     Ok(HealthReport { level, checks })
+}
+
+fn names(mut items: Vec<String>) -> String {
+    items.sort();
+    let shown: Vec<&str> = items.iter().take(5).map(String::as_str).collect();
+    let more = items.len().saturating_sub(shown.len());
+    format!("{}{}", shown.join(", "), if more > 0 { format!(" and {} more", more) } else { String::new() })
+}
+
+/// Server settings that make a nuke easier, independent of Sentinel's own setup.
+/// Member counts per role need the privileged members intent, so these checks look
+/// at roles and server settings only.
+fn hygiene(guild: &Guild, me: poise::serenity_prelude::UserId) -> Vec<Check> {
+    let mut checks = vec![];
+    let everyone = guild.id.everyone_role();
+    let my_roles: Vec<_> = guild.members.get(&me).map(|m| m.roles.to_vec()).unwrap_or_default();
+
+    if let Some(role) = guild.roles.get(&everyone) {
+        let risky = role.permissions & (protect::guarded_permissions() | Permissions::MENTION_EVERYONE);
+        if !risky.is_empty() {
+            checks.push(Check {
+                level: Level::Error,
+                title: "@everyone has dangerous permissions".into(),
+                detail: format!(
+                    "Every member, including anyone who just joined, has {}. Remove them from @everyone in Server Settings, Roles.",
+                    protect::permission_names(risky)
+                ),
+                tab: None,
+            });
+        }
+    }
+
+    let admin_roles: Vec<String> = guild
+        .roles
+        .iter()
+        .filter(|r| r.id != everyone && !r.managed() && r.permissions.contains(Permissions::ADMINISTRATOR))
+        .map(|r| r.name.to_string())
+        .collect();
+    if admin_roles.len() > 2 {
+        checks.push(Check {
+            level: Level::Warn,
+            title: format!("{} roles have Administrator", admin_roles.len()),
+            detail: format!(
+                "{} can do anything, including bypassing channel permissions. Give staff roles only the permissions they use, and keep Administrator to one role for the people who really need it.",
+                names(admin_roles)
+            ),
+            tab: None,
+        });
+    }
+
+    let admin_bots: Vec<String> = guild
+        .roles
+        .iter()
+        .filter(|r| r.managed() && !my_roles.contains(&r.id) && r.permissions.contains(Permissions::ADMINISTRATOR))
+        .map(|r| r.name.to_string())
+        .collect();
+    if !admin_bots.is_empty() {
+        checks.push(Check {
+            level: Level::Warn,
+            title: format!("{} bot{} with Administrator", admin_bots.len(), if admin_bots.len() == 1 { "" } else { "s" }),
+            detail: format!(
+                "If {} is compromised, it can nuke the server. Bots rarely need Administrator: re-invite them with only the permissions they use.",
+                names(admin_bots)
+            ),
+            tab: None,
+        });
+    }
+
+    if guild.mfa_level == poise::serenity_prelude::MfaLevel::None {
+        checks.push(Check {
+            level: Level::Warn,
+            title: "Moderators do not need 2FA".into(),
+            detail: "A moderator with a stolen password can ban, kick and delete without a second factor. The owner can turn on Require 2FA for moderator actions in Server Settings, Safety Setup.".into(),
+            tab: None,
+        });
+    }
+
+    checks
 }
 
 pub fn summary(report: &HealthReport, limit: usize) -> String {
@@ -299,6 +394,13 @@ pub async fn welcome(bot: Bot<'_>, guild_id: GuildId) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn names_are_sorted_and_capped() {
+        assert_eq!(names(vec!["b".into(), "a".into()]), "a, b");
+        let many: Vec<String> = (0..7).map(|i| format!("r{}", i)).collect();
+        assert_eq!(names(many), "r0, r1, r2, r3, r4 and 2 more");
+    }
 
     #[test]
     fn joins_reasons() {

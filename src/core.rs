@@ -9,77 +9,6 @@ use strum_macros::{Display, EnumString, EnumVariantNames};
 
 use crate::Error;
 
-#[derive(poise::ChoiceParameter)]
-pub enum UserLimitTypesChoices {
-    #[name = "Role Create"]
-    RoleAdd,
-    #[name = "Role Update"]
-    RoleUpdate,
-    #[name = "Role Remove"]
-    RoleRemove,
-    #[name = "Channel Create"]
-    ChannelAdd,
-    #[name = "Channel Update"]
-    ChannelUpdate,
-    #[name = "Channel Remove"]
-    ChannelRemove,
-    #[name = "Kick"]
-    Kick,
-    #[name = "Ban"]
-    Ban,
-    #[name = "Unban"]
-    Unban,
-    #[name = "Webhook Create"]
-    WebhookAdd,
-    #[name = "Webhook Remove"]
-    WebhookRemove,
-    #[name = "Emoji Create"]
-    EmojiAdd,
-    #[name = "Emoji Remove"]
-    EmojiRemove,
-    #[name = "Bot Added"]
-    BotAdd,
-    #[name = "Member Prune"]
-    MemberPrune,
-    #[name = "Server Settings Update"]
-    GuildUpdate,
-    #[name = "Invite Delete"]
-    InviteDelete,
-    #[name = "Integration Delete"]
-    IntegrationDelete,
-    #[name = "Bulk Message Delete"]
-    MessageBulkDelete,
-    #[name = "Dangerous Permission Granted"]
-    DangerousPermission,
-}
-
-impl UserLimitTypesChoices {
-    pub fn resolve(self) -> UserLimitTypes {
-        match self {
-            Self::RoleAdd => UserLimitTypes::RoleAdd,
-            Self::RoleUpdate => UserLimitTypes::RoleUpdate,
-            Self::RoleRemove => UserLimitTypes::RoleRemove,
-            Self::ChannelAdd => UserLimitTypes::ChannelAdd,
-            Self::ChannelUpdate => UserLimitTypes::ChannelUpdate,
-            Self::ChannelRemove => UserLimitTypes::ChannelRemove,
-            Self::Kick => UserLimitTypes::Kick,
-            Self::Ban => UserLimitTypes::Ban,
-            Self::Unban => UserLimitTypes::Unban,
-            Self::WebhookAdd => UserLimitTypes::WebhookAdd,
-            Self::WebhookRemove => UserLimitTypes::WebhookRemove,
-            Self::EmojiAdd => UserLimitTypes::EmojiAdd,
-            Self::EmojiRemove => UserLimitTypes::EmojiRemove,
-            Self::BotAdd => UserLimitTypes::BotAdd,
-            Self::MemberPrune => UserLimitTypes::MemberPrune,
-            Self::GuildUpdate => UserLimitTypes::GuildUpdate,
-            Self::InviteDelete => UserLimitTypes::InviteDelete,
-            Self::IntegrationDelete => UserLimitTypes::IntegrationDelete,
-            Self::MessageBulkDelete => UserLimitTypes::MessageBulkDelete,
-            Self::DangerousPermission => UserLimitTypes::DangerousPermission,
-        }
-    }
-}
-
 #[derive(EnumString, Display, PartialEq, EnumVariantNames, Clone, Debug, Serialize)]
 #[strum(serialize_all = "snake_case")]
 pub enum UserLimitTypes {
@@ -103,10 +32,20 @@ pub enum UserLimitTypes {
     IntegrationDelete,
     MessageBulkDelete,
     DangerousPermission,
+    StickerAdd,
+    StickerRemove,
+    SoundboardRemove,
+    ChannelPermissionUpdate,
+    MemberRoleRemove,
+    Timeout,
+    AppPermissionUpdate,
+    AutomodRuleUpdate,
+    AutomodRuleRemove,
+    SentinelTamper,
 }
 
 impl UserLimitTypes {
-    pub const ALL: [UserLimitTypes; 20] = [
+    pub const ALL: [UserLimitTypes; 30] = [
         Self::RoleAdd,
         Self::RoleUpdate,
         Self::RoleRemove,
@@ -127,7 +66,27 @@ impl UserLimitTypes {
         Self::IntegrationDelete,
         Self::MessageBulkDelete,
         Self::DangerousPermission,
+        Self::StickerAdd,
+        Self::StickerRemove,
+        Self::SoundboardRemove,
+        Self::ChannelPermissionUpdate,
+        Self::MemberRoleRemove,
+        Self::Timeout,
+        Self::AppPermissionUpdate,
+        Self::AutomodRuleUpdate,
+        Self::AutomodRuleRemove,
+        Self::SentinelTamper,
     ];
+
+    /// Parses either the stored value (`role_add`) or the label (`Roles Created`),
+    /// so typing a label instead of picking from autocomplete still works.
+    pub fn from_input(raw: &str) -> Result<Self, String> {
+        let raw = raw.trim();
+        raw.parse::<Self>()
+            .ok()
+            .or_else(|| Self::ALL.iter().find(|t| t.to_cond().eq_ignore_ascii_case(raw)).cloned())
+            .ok_or_else(|| format!("`{}` is not a known event. Pick one from the list as you type.", raw))
+    }
 
     pub fn to_cond(&self) -> String {
         match &self {
@@ -151,6 +110,16 @@ impl UserLimitTypes {
             Self::IntegrationDelete => "Integrations Deleted",
             Self::MessageBulkDelete => "Bulk Message Deletes",
             Self::DangerousPermission => "Dangerous Permissions Granted",
+            Self::StickerAdd => "Stickers Created",
+            Self::StickerRemove => "Stickers Removed",
+            Self::SoundboardRemove => "Soundboard Sounds Removed",
+            Self::ChannelPermissionUpdate => "Channel Permission Changes",
+            Self::MemberRoleRemove => "Roles Removed From Members",
+            Self::Timeout => "Timeouts",
+            Self::AppPermissionUpdate => "App Command Permission Changes",
+            Self::AutomodRuleUpdate => "AutoMod Rules Updated",
+            Self::AutomodRuleRemove => "AutoMod Rules Removed",
+            Self::SentinelTamper => "Attempts to Weaken Sentinel",
         }
         .to_string()
     }
@@ -452,4 +421,25 @@ impl PastHitLimits {
 
         Ok(hits)
     }    
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_event_round_trips_and_has_a_unique_label() {
+        let mut labels = std::collections::HashSet::new();
+        for t in UserLimitTypes::ALL.iter() {
+            assert_eq!(&t.to_string().parse::<UserLimitTypes>().unwrap(), t);
+            assert!(labels.insert(t.to_cond()), "duplicate label {}", t.to_cond());
+        }
+        assert_eq!(UserLimitTypes::ALL.len(), <UserLimitTypes as strum::VariantNames>::VARIANTS.len());
+    }
+
+    #[test]
+    fn from_input_accepts_values_and_labels() {
+        assert_eq!(UserLimitTypes::from_input("sticker_remove").unwrap(), UserLimitTypes::StickerRemove);
+        assert_eq!(UserLimitTypes::from_input("  timeouts ").unwrap(), UserLimitTypes::Timeout);
+        assert!(UserLimitTypes::from_input("nuke").is_err());
+    }
 }

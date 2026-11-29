@@ -64,6 +64,16 @@ pub async fn settings(
     guard_webhooks: Option<bool>,
     #[description = "Quarantine members who are not whitelisted when they change the vanity URL"]
     guard_vanity: Option<bool>,
+    #[description = "Act when someone weakens Sentinel's roles or permissions (on by default)"]
+    guard_self: Option<bool>,
+    #[description = "Restore Sentinel's anti-scam AutoMod rules if someone edits or deletes them (on by default)"]
+    guard_automod: Option<bool>,
+    #[description = "Require two admins or responders to end a lockdown (the owner can always end it)"]
+    lockdown_two_person: Option<bool>,
+    #[description = "Also send alerts to this HTTPS webhook (Discord, Slack or any JSON endpoint)"]
+    alert_webhook: Option<String>,
+    #[description = "Stop sending alerts to the webhook"]
+    clear_alert_webhook: Option<bool>,
     #[description = "Start a lockdown automatically when incidents pile up"]
     auto_lockdown: Option<bool>,
     #[description = "Incidents within 5 minutes that trigger an automatic lockdown (1-20)"]
@@ -101,6 +111,14 @@ pub async fn settings(
             guard_dangerous_perms,
             guard_webhooks,
             guard_vanity,
+            guard_self,
+            guard_automod,
+            lockdown_two_person,
+            alert_webhook_url: match (alert_webhook, clear_alert_webhook) {
+                (_, Some(true)) => Some(None),
+                (Some(url), _) => Some(Some(url)),
+                _ => None,
+            },
             auto_lockdown,
             auto_lockdown_threshold,
             auto_lockdown_window_secs: None,
@@ -205,8 +223,9 @@ pub async fn limits_add(
     ctx: Context<'_>,
     #[description = "The name of the limit"]
     limit_name: String,
-    #[description = "The type of limit to impose on moderators"]
-    limit_type: crate::core::UserLimitTypesChoices,
+    #[description = "The event to limit, such as Bans or Roles Removed"]
+    #[autocomplete = "crate::autocompletes::events_autocomplete"]
+    limit_type: String,
     #[description = "How many actions trigger the limit"]
     limit_per: i32,
     #[description = "The time interval infractions are counted in"]
@@ -229,7 +248,7 @@ pub async fn limits_add(
         scope: scope.map(ScopeChoice::resolve).unwrap_or(service::LimitScope::Moderator),
         dry_run: dry_run.unwrap_or(false),
         name: limit_name,
-        event: limit_type.resolve(),
+        event: crate::core::UserLimitTypes::from_input(&limit_type)?,
         action: limit_action.resolve(),
         per: limit_per,
         window_secs: limit_time.saturating_mul(limit_time_unit.to_seconds()),
@@ -254,8 +273,9 @@ pub async fn limits_edit(
     limit_id: String,
     #[description = "The new name of the limit"]
     limit_name: Option<String>,
-    #[description = "The new type of limit to impose on moderators"]
-    limit_type: Option<crate::core::UserLimitTypesChoices>,
+    #[description = "The new event to limit"]
+    #[autocomplete = "crate::autocompletes::events_autocomplete"]
+    limit_type: Option<String>,
     #[description = "How many actions trigger the limit"]
     limit_per: Option<i32>,
     #[description = "The new time interval infractions are counted in"]
@@ -278,7 +298,7 @@ pub async fn limits_edit(
         scope: scope.map(ScopeChoice::resolve),
         dry_run,
         name: limit_name,
-        event: limit_type.map(|t| t.resolve()),
+        event: limit_type.as_deref().map(crate::core::UserLimitTypes::from_input).transpose()?,
         action: limit_action.map(|a| a.resolve()),
         per: limit_per,
         window_secs: limit_time
@@ -694,8 +714,12 @@ pub async fn lockdown_start(ctx: Context<'_>) -> Result<(), Error> {
 pub async fn lockdown_end(ctx: Context<'_>) -> Result<(), Error> {
     ctx.defer().await?;
     let guild_id = ctx.guild_id().ok_or("Could not get guild id")?;
-    let report = protect::lockdown_end(Bot::from_ctx(ctx.serenity_context()), &ctx.data().pool, guild_id, ctx.author().id, "command").await?;
-    ctx.say(format!("Lockdown lifted. {} role{} restored.", report.roles_changed, plural(report.roles_changed))).await?;
+    let report = protect::request_lockdown_end(Bot::from_ctx(ctx.serenity_context()), &ctx.data().pool, guild_id, ctx.author().id, "command").await?;
+    if report.pending {
+        ctx.say("This server needs two people to end a lockdown. Another admin or responder has to run `/lockdown end` within 15 minutes to confirm.").await?;
+    } else {
+        ctx.say(format!("Lockdown lifted. {} role{} restored.", report.roles_changed, plural(report.roles_changed))).await?;
+    }
     Ok(())
 }
 
@@ -711,6 +735,9 @@ pub async fn lockdown_status(ctx: Context<'_>) -> Result<(), Error> {
             status.started_by.unwrap_or_default()
         ))
         .await?;
+        if let Some(requested_by) = status.end_requested_by {
+            ctx.say(format!("<@{}> has asked to end it and is waiting for a second admin or responder to confirm.", requested_by)).await?;
+        }
     } else {
         ctx.say("This server is not in lockdown.").await?;
     }
@@ -967,6 +994,93 @@ pub async fn snapshot_restore(
         report.roles_reset,
         plural(report.roles_reset),
         if report.failures.is_empty() { String::new() } else { format!(" {} item{} failed; see the dashboard audit log.", report.failures.len(), plural(report.failures.len())) }
+    ))
+    .await?;
+    Ok(())
+}
+
+/// Undo Sentinel's response to a limit hit: unban, lift the timeout or give roles back
+#[poise::command(slash_command, guild_only)]
+pub async fn release(
+    ctx: Context<'_>,
+    #[description = "The limit hit to release"]
+    #[autocomplete = "crate::autocompletes::release_autocomplete"]
+    hit: String,
+) -> Result<(), Error> {
+    ctx.defer().await?;
+    let guild_id = ctx.guild_id().ok_or("Could not get guild id")?;
+    let outcome = protect::release_hit(Bot::from_ctx(ctx.serenity_context()), &ctx.data().pool, guild_id, &hit, ctx.author().id, "command").await?;
+    ctx.say(outcome).await?;
+    Ok(())
+}
+
+/// Manage responders: people who can handle incidents without changing settings
+#[poise::command(slash_command, guild_only, subcommands("responders_add", "responders_remove", "responders_view"))]
+pub async fn responders(_ctx: Context<'_>) -> Result<(), Error> {
+    Ok(())
+}
+
+fn responder_target(user: Option<User>, role: Option<Role>) -> Result<(String, &'static str, String), Error> {
+    match (user, role) {
+        (Some(user), None) => Ok((user.id.to_string(), "user", format!("<@{}>", user.id))),
+        (None, Some(role)) => Ok((role.id.to_string(), "role", format!("<@&{}>", role.id))),
+        _ => Err("Pick either a user or a role".into()),
+    }
+}
+
+/// Let a user or role end lockdowns, restore quarantines and release hits
+#[poise::command(slash_command, guild_only, rename = "add")]
+pub async fn responders_add(
+    ctx: Context<'_>,
+    #[description = "A user who can respond to incidents"] user: Option<User>,
+    #[description = "A role whose members can respond to incidents"] role: Option<Role>,
+) -> Result<(), Error> {
+    let guild_id = ctx.guild_id().ok_or("Could not get guild id")?;
+    let (id, kind, mention) = responder_target(user, role)?;
+    crate::access::add_responder(&ctx.data().pool, guild_id, &id, kind, ctx.author().id).await?;
+    service::record_audit(&ctx.data().pool, guild_id, ctx.author().id, "command", "responder_added", &format!("Added {} as a responder", mention)).await;
+    ctx.say(format!(
+        "{} can now run `/lockdown`, `/quarantine` and `/release`, but cannot change settings.",
+        mention
+    ))
+    .await?;
+    Ok(())
+}
+
+/// Stop a user or role from responding to incidents
+#[poise::command(slash_command, guild_only, rename = "remove")]
+pub async fn responders_remove(
+    ctx: Context<'_>,
+    #[description = "The user to remove"] user: Option<User>,
+    #[description = "The role to remove"] role: Option<Role>,
+) -> Result<(), Error> {
+    let guild_id = ctx.guild_id().ok_or("Could not get guild id")?;
+    let (id, _, mention) = responder_target(user, role)?;
+    crate::access::remove_responder(&ctx.data().pool, guild_id, &id).await?;
+    service::record_audit(&ctx.data().pool, guild_id, ctx.author().id, "command", "responder_removed", &format!("Removed {} as a responder", mention)).await;
+    ctx.say(format!("{} is no longer a responder.", mention)).await?;
+    Ok(())
+}
+
+/// List the users and roles that can respond to incidents
+#[poise::command(slash_command, guild_only, rename = "view")]
+pub async fn responders_view(ctx: Context<'_>) -> Result<(), Error> {
+    let guild_id = ctx.guild_id().ok_or("Could not get guild id")?;
+    let list = crate::access::responders(&ctx.data().pool, guild_id).await?;
+    if list.is_empty() {
+        ctx.say("There are no responders. Add one with `/responders add`.").await?;
+        return Ok(());
+    }
+    let lines = list
+        .iter()
+        .map(|r| if r.kind == "role" { format!("- <@&{}> (role)", r.id) } else { format!("- <@{}>", r.id) })
+        .collect::<Vec<_>>()
+        .join("\n");
+    ctx.send(CreateReply::default().embed(
+        CreateEmbed::default()
+            .title("Responders")
+            .description(format!("{}\n\nResponders can run `/lockdown`, `/quarantine` and `/release`.", lines))
+            .color(0x1F8FBF),
     ))
     .await?;
     Ok(())

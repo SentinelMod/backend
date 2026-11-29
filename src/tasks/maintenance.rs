@@ -29,6 +29,11 @@ pub async fn omniplex_stats(ctx: &Context) -> Result<(), crate::Error> {
     Ok(())
 }
 
+pub async fn directory_stats(ctx: &Context) -> Result<(), crate::Error> {
+    crate::directories::post_stats(&ctx.cache).await;
+    Ok(())
+}
+
 pub async fn retention(ctx: &Context) -> Result<(), crate::Error> {
     let data = ctx.data::<Data>();
     let result = sqlx::query(

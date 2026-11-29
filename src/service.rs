@@ -312,6 +312,12 @@ pub struct GuildSettings {
     pub guard_dangerous_perms: bool,
     pub guard_webhooks: bool,
     pub guard_vanity: bool,
+    pub guard_self: bool,
+    pub guard_automod: bool,
+    pub lockdown_two_person: bool,
+    /// Secret: never serialized, so it stays out of config exports and API responses.
+    #[serde(skip_serializing)]
+    pub alert_webhook_url: Option<String>,
     pub auto_lockdown: bool,
     pub auto_lockdown_threshold: i32,
     pub auto_lockdown_window_secs: i32,
@@ -337,6 +343,10 @@ impl Default for GuildSettings {
             guard_dangerous_perms: false,
             guard_webhooks: false,
             guard_vanity: false,
+            guard_self: true,
+            guard_automod: true,
+            lockdown_two_person: false,
+            alert_webhook_url: None,
             auto_lockdown: false,
             auto_lockdown_threshold: 2,
             auto_lockdown_window_secs: 300,
@@ -355,7 +365,7 @@ impl Default for GuildSettings {
 const SETTINGS_COLUMNS: &str = "logs_channel_id, logs_enabled, logs_color, alert_role_id, alert_dm_owner, guard_bot_add,
     guard_dangerous_perms, guard_webhooks, guard_vanity, auto_lockdown, auto_lockdown_threshold, auto_lockdown_window_secs,
     snapshots_enabled, digest_enabled, antiscam_links, antiscam_mentions, antiscam_mention_limit, antiscam_timeout_secs,
-    antiscam_everyone, antiscam_invites";
+    antiscam_everyone, antiscam_invites, guard_self, guard_automod, lockdown_two_person, alert_webhook_url";
 
 pub async fn settings(pool: &PgPool, guild_id: GuildId) -> ServiceResult<GuildSettings> {
     let row: Option<GuildSettings> = sqlx::query_as(&format!("SELECT {} FROM guild_settings WHERE guild_id = $1", SETTINGS_COLUMNS))
@@ -378,6 +388,11 @@ pub struct SettingsPatch {
     pub guard_dangerous_perms: Option<bool>,
     pub guard_webhooks: Option<bool>,
     pub guard_vanity: Option<bool>,
+    pub guard_self: Option<bool>,
+    pub guard_automod: Option<bool>,
+    pub lockdown_two_person: Option<bool>,
+    #[serde(default, deserialize_with = "double_option")]
+    pub alert_webhook_url: Option<Option<String>>,
     pub auto_lockdown: Option<bool>,
     pub auto_lockdown_threshold: Option<i32>,
     pub auto_lockdown_window_secs: Option<i32>,
@@ -407,6 +422,10 @@ impl SettingsPatch {
         if self.guard_dangerous_perms.is_some() { changed.push("permission guard"); }
         if self.guard_webhooks.is_some() { changed.push("webhook guard"); }
         if self.guard_vanity.is_some() { changed.push("vanity guard"); }
+        if self.guard_self.is_some() { changed.push("self-protection guard"); }
+        if self.guard_automod.is_some() { changed.push("AutoMod rule guard"); }
+        if self.lockdown_two_person.is_some() { changed.push("two-person lockdown end"); }
+        if self.alert_webhook_url.is_some() { changed.push("alert webhook"); }
         if self.auto_lockdown.is_some() || self.auto_lockdown_threshold.is_some() || self.auto_lockdown_window_secs.is_some() {
             changed.push("auto-lockdown");
         }
@@ -468,6 +487,25 @@ pub async fn update_settings(pool: &PgPool, guild_id: GuildId, patch: SettingsPa
         }
     }
 
+    // A blank value from a form clears the webhook. A new URL must pass the safety
+    // checks and accept a test message before it is saved.
+    let webhook = match patch.alert_webhook_url.clone() {
+        Some(Some(url)) if !url.trim().is_empty() => {
+            let url = crate::webhooks::validate(&url).map_err(ServiceError::Invalid)?;
+            let test = crate::webhooks::Alert {
+                title: "Sentinel alerts connected".into(),
+                body: "Sentinel will post its alerts here as well as in Discord.".into(),
+                guild_id: guild_id.to_string(),
+                guild_name: "Sentinel".into(),
+                link: crate::protect::dashboard_link(guild_id, "settings"),
+            };
+            crate::webhooks::send(&url, &test).await.map_err(|e| ServiceError::Invalid(format!("Sentinel could not send a test alert: {}", e)))?;
+            Some(Some(url))
+        }
+        Some(_) => Some(None),
+        None => None,
+    };
+
     ensure_guild(pool, guild_id).await?;
     let current = settings(pool, guild_id).await?;
     let next = GuildSettings {
@@ -480,6 +518,10 @@ pub async fn update_settings(pool: &PgPool, guild_id: GuildId, patch: SettingsPa
         guard_dangerous_perms: patch.guard_dangerous_perms.unwrap_or(current.guard_dangerous_perms),
         guard_webhooks: patch.guard_webhooks.unwrap_or(current.guard_webhooks),
         guard_vanity: patch.guard_vanity.unwrap_or(current.guard_vanity),
+        guard_self: patch.guard_self.unwrap_or(current.guard_self),
+        guard_automod: patch.guard_automod.unwrap_or(current.guard_automod),
+        lockdown_two_person: patch.lockdown_two_person.unwrap_or(current.lockdown_two_person),
+        alert_webhook_url: webhook.unwrap_or(current.alert_webhook_url),
         auto_lockdown: patch.auto_lockdown.unwrap_or(current.auto_lockdown),
         auto_lockdown_threshold: patch.auto_lockdown_threshold.unwrap_or(current.auto_lockdown_threshold),
         auto_lockdown_window_secs: patch.auto_lockdown_window_secs.unwrap_or(current.auto_lockdown_window_secs),
@@ -498,7 +540,8 @@ pub async fn update_settings(pool: &PgPool, guild_id: GuildId, patch: SettingsPa
                 alert_dm_owner = $6, guard_bot_add = $7, guard_dangerous_perms = $8, guard_webhooks = $9, guard_vanity = $10,
                 auto_lockdown = $11, auto_lockdown_threshold = $12, auto_lockdown_window_secs = $13,
                 snapshots_enabled = $14, digest_enabled = $15, antiscam_links = $16, antiscam_mentions = $17,
-                antiscam_mention_limit = $18, antiscam_timeout_secs = $19, antiscam_everyone = $20, antiscam_invites = $21
+                antiscam_mention_limit = $18, antiscam_timeout_secs = $19, antiscam_everyone = $20, antiscam_invites = $21,
+                guard_self = $22, guard_automod = $23, lockdown_two_person = $24, alert_webhook_url = $25
          WHERE guild_id = $1",
     )
     .bind(guild_id.to_string())
@@ -522,6 +565,10 @@ pub async fn update_settings(pool: &PgPool, guild_id: GuildId, patch: SettingsPa
     .bind(next.antiscam_timeout_secs)
     .bind(next.antiscam_everyone)
     .bind(next.antiscam_invites)
+    .bind(next.guard_self)
+    .bind(next.guard_automod)
+    .bind(next.lockdown_two_person)
+    .bind(&next.alert_webhook_url)
     .execute(pool)
     .await?;
     Ok(next)

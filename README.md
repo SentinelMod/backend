@@ -71,7 +71,7 @@ Sentinel cannot manage roles above its highest role. Move the bot role above the
 
 ## Configuration
 
-Sentinel supports either `config.yaml` or environment variables. Environment variables are convenient for Docker and Dokploy deployments. A `.env` file is also accepted for local development and should not be committed.
+Sentinel supports either `config.yaml` or environment variables. Environment variables are convenient for Docker and Dokploy deployments. A `.env` file is also accepted for local development and should not be committed. Start from [.env.example](.env.example), which lists every variable with its default: `cp .env.example .env`.
 
 Required environment variables:
 
@@ -91,9 +91,12 @@ API_BIND_ADDR=127.0.0.1:4950
 DASHBOARD_API_SECRET=a-long-random-string
 ANTISCAM_FEED_URL=https://example.com/domains.json
 OMNIPLEX_TOKEN=your-omniplex-bot-token
+TOPGG_TOKEN=your-topgg-token
+DBL_TOKEN=your-discordbotlist-token
+DBOTS_TOKEN=your-discord-bots-gg-token
 ```
 
-`DASHBOARD_API_SECRET` enables the dashboard API and must match the website's value. `FRONTEND_URL` is used for dashboard links in alerts. `ANTISCAM_FEED_URL` overrides the scam domain list (JSON with a `domains` array, or one domain per line). `OMNIPLEX_TOKEN` is the bot token from Omniplex; when set, Sentinel replaces its Omniplex command list on startup, posts any `CHANGELOG.md` version it has not posted yet, and posts server, shard and user counts every 15 minutes. `OMNIPLEX_API_URL` overrides the API base.
+`DASHBOARD_API_SECRET` enables the dashboard API and must match the website's value. `FRONTEND_URL` is used for dashboard links in alerts. `ANTISCAM_FEED_URL` overrides the scam domain list (JSON with a `domains` array, or one domain per line). `OMNIPLEX_TOKEN` is the bot token from Omniplex; when set, Sentinel replaces its Omniplex command list on startup, posts any `CHANGELOG.md` version it has not posted yet, and posts server, shard and user counts every 15 minutes. `OMNIPLEX_API_URL` overrides the API base. `TOPGG_TOKEN`, `DBL_TOKEN` and `DBOTS_TOKEN` are the tokens from each directory's bot settings page; Sentinel posts its server count to every directory with a token every 30 minutes and skips the rest.
 
 The website (`frontend/.env.local`) uses:
 
