@@ -5,12 +5,14 @@ use log::{error, info};
 use once_cell::sync::OnceCell;
 use poise::serenity_prelude::{FullEvent, GuildId, RoleAction, RoleId, UserId};
 use serenity::model::guild::audit_log::{
-    Action, ChannelAction, EmojiAction, IntegrationAction, InviteAction, MemberAction, MessageAction, WebhookAction,
+    Action, AutoModAction, Change, ChannelAction, EmojiAction, IntegrationAction, InviteAction, MemberAction, MessageAction,
+    StickerAction, WebhookAction,
 };
 use protect::Bot;
 use sqlx::postgres::PgPoolOptions;
 use std::sync::Arc;
 
+mod access;
 mod antiscam;
 mod autocompletes;
 mod changelog;
@@ -21,6 +23,7 @@ mod health;
 mod help;
 mod core;
 mod dashboard;
+mod directories;
 mod global_stats;
 mod omniplex;
 mod owner;
@@ -30,7 +33,9 @@ mod recovery;
 mod service;
 mod server;
 mod stats;
+mod tamper;
 mod utils;
+mod webhooks;
 mod tasks;
 
 type Error = Box<dyn std::error::Error + Send + Sync>;
@@ -247,6 +252,9 @@ async fn event_listener<'a>(
 
                             let changes = entry.changes.as_deref().unwrap_or_default();
                             let bot = Bot::from_ctx(ctx.serenity_context);
+                            if tamper::guard_role_permissions(bot, &user_data.pool, *guild_id, entry.user_id, RoleId::new(r_id.get()), changes).await {
+                                record(ctx.serenity_context, &user_data.pool, *guild_id, entry.user_id, core::UserLimitTypes::SentinelTamper, r_id.to_string()).await?;
+                            }
                             if protect::guard_role_permissions(bot, &user_data.pool, *guild_id, entry.user_id, RoleId::new(r_id.get()), changes).await {
                                 record(ctx.serenity_context, &user_data.pool, *guild_id, entry.user_id, core::UserLimitTypes::DangerousPermission, r_id.to_string()).await?;
                             }
@@ -339,10 +347,26 @@ async fn event_listener<'a>(
                         MemberAction::RoleUpdate => {
                             let member_id = UserId::new(target.ok_or("No member ID found")?);
                             let changes = entry.changes.as_deref().unwrap_or_default();
+                            if tamper::guard_member_roles(bot, pool, *guild_id, entry.user_id, member_id, changes).await {
+                                record(ctx.serenity_context, pool, *guild_id, entry.user_id, core::UserLimitTypes::SentinelTamper, member_id.to_string()).await?;
+                            }
+                            if changes.iter().any(|c| matches!(c, Change::RolesRemove { new: Some(roles), .. } if !roles.is_empty())) {
+                                record(ctx.serenity_context, pool, *guild_id, entry.user_id, core::UserLimitTypes::MemberRoleRemove, member_id.to_string()).await?;
+                            }
                             if protect::guard_member_roles(bot, pool, *guild_id, entry.user_id, member_id, changes).await {
                                 record(ctx.serenity_context, pool, *guild_id, entry.user_id, core::UserLimitTypes::DangerousPermission, member_id.to_string()).await
                             } else {
                                 Ok(())
+                            }
+                        }
+                        MemberAction::Update => {
+                            let changes = entry.changes.as_deref().unwrap_or_default();
+                            let timed_out = changes.iter().any(|c| matches!(c, Change::CommunicationDisabledUntil { new: Some(_), .. }));
+                            match target {
+                                Some(member_id) if timed_out => {
+                                    record(ctx.serenity_context, pool, *guild_id, entry.user_id, core::UserLimitTypes::Timeout, member_id.to_string()).await
+                                }
+                                _ => Ok(()),
                             }
                         }
                         MemberAction::Kick | MemberAction::BanAdd | MemberAction::BanRemove => {
@@ -376,6 +400,41 @@ async fn event_listener<'a>(
                     let target = entry.target_id.map(|id| id.to_string()).unwrap_or_else(|| "channel".to_string());
                     record(ctx.serenity_context, &user_data.pool, *guild_id, entry.user_id, core::UserLimitTypes::MessageBulkDelete, target).await
                 }
+                Action::Sticker(sa) => {
+                    let limit_type = match sa {
+                        StickerAction::Create => core::UserLimitTypes::StickerAdd,
+                        StickerAction::Delete => core::UserLimitTypes::StickerRemove,
+                        _ => return Ok(()),
+                    };
+                    let target = entry.target_id.map(|id| id.to_string()).unwrap_or_else(|| "sticker".to_string());
+                    record(ctx.serenity_context, &user_data.pool, *guild_id, entry.user_id, limit_type, target).await
+                }
+                Action::ChannelOverwrite(_) => {
+                    let target = entry.target_id.map(|id| id.to_string()).unwrap_or_else(|| "channel".to_string());
+                    record(ctx.serenity_context, &user_data.pool, *guild_id, entry.user_id, core::UserLimitTypes::ChannelPermissionUpdate, target).await
+                }
+                Action::AutoMod(aa @ (AutoModAction::RuleUpdate | AutoModAction::RuleDelete)) => {
+                    let deleted = matches!(aa, AutoModAction::RuleDelete);
+                    let rule_id = entry.target_id.ok_or("No AutoMod rule ID found")?;
+                    tamper::guard_automod_rule(
+                        Bot::from_ctx(ctx.serenity_context),
+                        &user_data.pool,
+                        *guild_id,
+                        entry.user_id,
+                        serenity::all::RuleId::new(rule_id.get()),
+                        deleted,
+                    )
+                    .await;
+                    let limit_type = if deleted { core::UserLimitTypes::AutomodRuleRemove } else { core::UserLimitTypes::AutomodRuleUpdate };
+                    record(ctx.serenity_context, &user_data.pool, *guild_id, entry.user_id, limit_type, rule_id.to_string()).await
+                }
+                // Not modelled by serenity yet: 121 is APPLICATION_COMMAND_PERMISSION_UPDATE
+                // and 132 is SOUNDBOARD_SOUND_DELETE.
+                Action::Unknown(code @ (121 | 132)) => {
+                    let limit_type = if code == 121 { core::UserLimitTypes::AppPermissionUpdate } else { core::UserLimitTypes::SoundboardRemove };
+                    let target = entry.target_id.map(|id| id.to_string()).unwrap_or_else(|| "unknown".to_string());
+                    record(ctx.serenity_context, &user_data.pool, *guild_id, entry.user_id, limit_type, target).await
+                }
                 _ => Ok(()),
             };
 
@@ -384,9 +443,24 @@ async fn event_listener<'a>(
                 return Err(res);
             }
         }
-        FullEvent::GuildCreate { guild, is_new: Some(true) } => {
-            info!("Joined guild {} ({})", guild.name, guild.id);
-            health::welcome(Bot::from_ctx(ctx.serenity_context), guild.id).await;
+        FullEvent::GuildCreate { guild, is_new } => {
+            tamper::baseline(Bot::from_ctx(ctx.serenity_context), guild.id);
+            if *is_new == Some(true) {
+                info!("Joined guild {} ({})", guild.name, guild.id);
+                health::welcome(Bot::from_ctx(ctx.serenity_context), guild.id).await;
+            }
+        }
+        FullEvent::GuildDelete { incomplete, .. } => {
+            tamper::forget(incomplete.id);
+        }
+        FullEvent::GuildRoleUpdate { new, .. } => {
+            let user_data = ctx.serenity_context.data::<Data>();
+            tamper::on_role_update(
+                ctx.serenity_context.cache.clone(),
+                ctx.serenity_context.http.clone(),
+                user_data.pool.clone(),
+                new.guild_id,
+            );
         }
         FullEvent::AutoModActionExecution { execution } => {
             let user_data = ctx.serenity_context.data::<Data>();
@@ -407,6 +481,27 @@ async fn record(
     target: String,
 ) -> Result<(), Error> {
     handler::handle_mod_action(guild_id, user_id, pool, ctx, kind, target).await
+}
+
+/// Connects to Postgres, retrying for about a minute. A database container often
+/// starts after the bot, and a short wait beats a crash loop.
+async fn connect_database(max_connections: u32) -> sqlx::PgPool {
+    const ATTEMPTS: u32 = 12;
+    let mut attempt = 1;
+    loop {
+        match PgPoolOptions::new().max_connections(max_connections).connect(&config::CONFIG.database_url).await {
+            Ok(pool) => return pool,
+            Err(e) if attempt < ATTEMPTS => {
+                error!(
+                    "Could not connect to the database (attempt {}/{}): {}. Check that DATABASE_URL's host is reachable from this container. Retrying in 5 seconds.",
+                    attempt, ATTEMPTS, e
+                );
+                attempt += 1;
+                tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+            }
+            Err(e) => panic!("Could not connect to the database after {} attempts: {}", ATTEMPTS, e),
+        }
+    }
 }
 
 #[tokio::main]
@@ -437,11 +532,7 @@ async fn main() {
         serenity::all::GatewayIntents::non_privileged(),
     );
 
-    let pool = PgPoolOptions::new()
-        .max_connections(MAX_CONNECTIONS)
-        .connect(&config::CONFIG.database_url)
-        .await
-        .expect("Could not initialize connection");
+    let pool = connect_database(MAX_CONNECTIONS).await;
 
     info!("Applying database migrations");
     sqlx::migrate!("./migrations")
@@ -481,6 +572,8 @@ async fn main() {
                 cmds::health(),
                 cmds::quarantine(),
                 cmds::snapshot(),
+                cmds::release(),
+                cmds::responders(),
                 owner::guild(),
             ],
             command_check: Some(|ctx| {
@@ -489,13 +582,17 @@ async fn main() {
                         return Ok(true);
                     }
 
-                    crate::utils::is_guild_admin(
-                        &ctx,
-                        &ctx.data().pool,
-                        ctx.guild_id().ok_or("Could not get guild id")?,
-                        ctx.author().id.to_string(),
-                    )
-                    .await?;
+                    let guild_id = ctx.guild_id().ok_or("This command can only be run from servers")?;
+                    let roles = ctx.author_member().await.map(|m| m.roles.to_vec());
+                    let level = access::level(Bot::from_ctx(ctx.serenity_context()), &ctx.data().pool, guild_id, ctx.author().id, roles).await?;
+                    match level {
+                        Some(access::Access::Owner | access::Access::Admin) => {}
+                        Some(access::Access::Responder) if access::responder_may_run(&ctx.command().qualified_name) => {}
+                        Some(access::Access::Responder) => {
+                            return Err("Responders can run /lockdown, /quarantine and /release. Ask a Sentinel admin for anything else.".into())
+                        }
+                        None => return Err("Only the server owner, Sentinel admins and responders can use Sentinel's commands".into()),
+                    }
 
                     if let Some(guild_id) = ctx.guild_id() {
                         if ctx.command().name == "setup" {

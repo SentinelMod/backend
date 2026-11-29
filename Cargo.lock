@@ -2280,7 +2280,7 @@ dependencies = [
 
 [[package]]
 name = "skynet"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -2304,6 +2304,7 @@ dependencies = [
  "strum_macros 0.24.3",
  "tokio",
  "tower-http",
+ "url",
  "vergen",
 ]
 

@@ -53,6 +53,9 @@ pub async fn setup_server(pool: PgPool, cache_http: CacheHttpImpl) {
         .route("/api/dashboard/guilds/:gid/health", get(crate::dashboard::health))
         .route("/api/dashboard/guilds/:gid/antiscam", get(crate::dashboard::antiscam_status).post(crate::dashboard::antiscam_sync))
         .route("/api/dashboard/guilds/:gid/hits/:hid/notes", post(crate::dashboard::add_hit_note))
+        .route("/api/dashboard/guilds/:gid/hits/:hid/release", post(crate::dashboard::release_hit))
+        .route("/api/dashboard/guilds/:gid/responders", post(crate::dashboard::add_responder))
+        .route("/api/dashboard/guilds/:gid/responders/:eid", delete(crate::dashboard::remove_responder))
         .route("/api/dashboard/presets", get(crate::dashboard::preset_catalog))
         .route("/api/dashboard/guilds/:gid/presets/:key", post(crate::dashboard::apply_preset))
         .route("/api/dashboard/guilds/:gid/config", get(crate::dashboard::export_config).post(crate::dashboard::import_config))
@@ -167,9 +170,13 @@ pub const CATALOG: &[(&str, &str, &str)] = &[
     ("whitelist add", "Administration", "Exempt a trusted user or role from limit tracking."),
     ("whitelist remove", "Administration", "Remove a user or role from the whitelist."),
     ("whitelist view", "Administration", "Review whitelisted users and roles."),
+    ("responders add", "Administration", "Let a user or role handle incidents without changing settings."),
+    ("responders remove", "Administration", "Stop a user or role from handling incidents."),
+    ("responders view", "Administration", "List responders."),
     ("lockdown start", "Incident", "Strip dangerous permissions from roles and pause invites."),
     ("lockdown end", "Incident", "Restore permissions removed by a lockdown."),
     ("lockdown status", "Incident", "Check whether the server is in lockdown."),
+    ("release", "Incident", "Undo Sentinel's response to a limit hit: unban, lift a timeout or give roles back."),
     ("quarantine view", "Incident", "List members Sentinel has quarantined."),
     ("quarantine restore", "Incident", "Give a quarantined member their roles back."),
     ("antiscam setup", "Protection", "Block scam links, mass mentions, @everyone and invites with AutoMod."),

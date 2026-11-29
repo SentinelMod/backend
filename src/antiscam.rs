@@ -354,7 +354,7 @@ pub async fn sync(bot: Bot<'_>, pool: &PgPool, guild_id: GuildId) -> ServiceResu
     status(pool, guild_id).await
 }
 
-async fn sentinel_rule_kind(pool: &PgPool, guild_id: GuildId, rule_id: RuleId) -> Option<&'static str> {
+pub async fn sentinel_rule_kind(pool: &PgPool, guild_id: GuildId, rule_id: RuleId) -> Option<&'static str> {
     let (link, mention, ping): (Option<String>, Option<String>, Option<String>) =
         sqlx::query_as("SELECT antiscam_link_rule_id, antiscam_mention_rule_id, antiscam_ping_rule_id FROM guild_settings WHERE guild_id = $1")
             .bind(guild_id.to_string())

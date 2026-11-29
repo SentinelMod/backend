@@ -196,6 +196,8 @@ struct Settings {
     stored: GuildSettings,
     logs_channel_name: Option<String>,
     alert_role_name: Option<String>,
+    /// Only the host is sent; the full webhook URL is a secret.
+    alert_webhook_host: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -253,6 +255,7 @@ pub struct Overview {
     limits: Vec<LimitView>,
     whitelist: Vec<Entity>,
     admins: Vec<Entity>,
+    responders: Vec<Entity>,
     totals: Totals,
     activity: Vec<Day>,
 }
@@ -303,6 +306,8 @@ pub async fn overview(
         .await
         .map_err(db_error)?;
 
+    let responders = crate::access::responders(pool, gid).await?;
+
     let totals: (i64, i64, i64, i64) = sqlx::query_as(
         "SELECT
             (SELECT COUNT(*) FROM user_actions WHERE guild_id = $1),
@@ -342,6 +347,7 @@ pub async fn overview(
     let settings = Settings {
         logs_channel_name: stored.logs_channel_id.as_deref().and_then(|id| names.channel(id)),
         alert_role_name: stored.alert_role_id.as_deref().and_then(|id| names.role(id)),
+        alert_webhook_host: stored.alert_webhook_url.as_deref().and_then(crate::webhooks::display_host),
         stored,
     };
     let viewer = Viewer { id: viewer_id.to_string(), is_owner: guild.owner_id == viewer_id };
@@ -388,6 +394,10 @@ pub async fn overview(
         limits,
         whitelist,
         admins,
+        responders: responders
+            .into_iter()
+            .map(|r| Entity { name: if r.kind == "role" { names.role(&r.id) } else { names.user(&r.id) }, id: r.id, kind: r.kind })
+            .collect(),
         totals: Totals { actions: totals.0, actions_7d: totals.1, hits: totals.2, hits_7d: totals.3 },
         activity: activity.into_iter().map(|(date, actions, hits)| Day { date, actions, hits }).collect(),
     }))
@@ -501,6 +511,8 @@ pub struct HitView {
     cause_count: i32,
     notes: Vec<String>,
     created_at: String,
+    released_at: Option<String>,
+    released_by: Option<String>,
 }
 
 pub async fn hits(
@@ -511,9 +523,10 @@ pub async fn hits(
 ) -> ApiResult<Vec<HitView>> {
     authorize_guild(&app, &headers, gid).await?;
 
-    let rows: Vec<(String, String, String, String, Option<String>, Option<String>, bool, i32, Vec<String>, DateTime<Utc>)> = sqlx::query_as(
+    type Row = (String, String, String, String, Option<String>, Option<String>, bool, i32, Vec<String>, DateTime<Utc>, Option<DateTime<Utc>>, Option<String>);
+    let rows: Vec<Row> = sqlx::query_as(
         "SELECT p.id, p.user_id, p.limit_id, COALESCE(l.limit_name, 'Deleted limit'), l.limit_action, p.action_taken, p.dry_run,
-                COALESCE(cardinality(p.cause), 0), p.notes, p.created_at
+                COALESCE(cardinality(p.cause), 0), p.notes, p.created_at, p.released_at, p.released_by
          FROM past_hit_limits p
          LEFT JOIN limits l ON l.limit_id = p.limit_id
          WHERE p.guild_id = $1
@@ -529,7 +542,9 @@ pub async fn hits(
     let names = Names(app.cache_http.cache.guild(gid));
     Ok(Json(
         rows.into_iter()
-            .map(|(id, user_id, limit_id, limit_name, action, action_taken, dry_run, cause_count, notes, created_at)| HitView {
+            .map(|(id, user_id, limit_id, limit_name, action, action_taken, dry_run, cause_count, notes, created_at, released_at, released_by)| HitView {
+                released_at: released_at.map(|t| t.to_rfc3339()),
+                released_by,
                 user_name: names.user(&user_id),
                 action_label: action.as_deref().map(limit_action_label),
                 action_taken,
@@ -1032,7 +1047,7 @@ pub async fn set_lockdown(
     let report = if body.active {
         protect::lockdown_start(bot, &app.pool, gid, actor, "dashboard").await?
     } else {
-        protect::lockdown_end(bot, &app.pool, gid, actor, "dashboard").await?
+        protect::request_lockdown_end(bot, &app.pool, gid, actor, "dashboard").await?
     };
     Ok(Json(report))
 }
@@ -1178,8 +1193,10 @@ pub struct HitDetail {
 pub async fn hit_detail(State(app): State<Arc<AppState>>, Path((gid, hid)): Path<(GuildId, String)>, headers: HeaderMap) -> ApiResult<HitDetail> {
     authorize_guild(&app, &headers, gid).await?;
 
-    let row: Option<(String, String, String, Option<String>, Option<String>, bool, Vec<String>, Vec<String>, DateTime<Utc>)> = sqlx::query_as(
-        "SELECT p.user_id, p.limit_id, COALESCE(l.limit_name, 'Deleted limit'), l.limit_action, p.action_taken, p.dry_run, p.cause, p.notes, p.created_at
+    type Row = (String, String, String, Option<String>, Option<String>, bool, Vec<String>, Vec<String>, DateTime<Utc>, Option<DateTime<Utc>>, Option<String>);
+    let row: Option<Row> = sqlx::query_as(
+        "SELECT p.user_id, p.limit_id, COALESCE(l.limit_name, 'Deleted limit'), l.limit_action, p.action_taken, p.dry_run, p.cause, p.notes, p.created_at,
+                p.released_at, p.released_by
          FROM past_hit_limits p LEFT JOIN limits l ON l.limit_id = p.limit_id
          WHERE p.guild_id = $1 AND p.id = $2",
     )
@@ -1188,7 +1205,7 @@ pub async fn hit_detail(State(app): State<Arc<AppState>>, Path((gid, hid)): Path
     .fetch_optional(&app.pool)
     .await
     .map_err(db_error)?;
-    let (user_id, limit_id, limit_name, action, action_taken, dry_run, cause, notes, created_at) =
+    let (user_id, limit_id, limit_name, action, action_taken, dry_run, cause, notes, created_at, released_at, released_by) =
         row.ok_or(ApiError(StatusCode::NOT_FOUND, "That hit was not found".into()))?;
 
     let causes: Vec<(String, String, DateTime<Utc>, String, String, Vec<String>)> = sqlx::query_as(
@@ -1220,6 +1237,8 @@ pub async fn hit_detail(State(app): State<Arc<AppState>>, Path((gid, hid)): Path
             cause_count: cause.len() as i32,
             notes,
             created_at: created_at.to_rfc3339(),
+            released_at: released_at.map(|t| t.to_rfc3339()),
+            released_by,
             id: hid,
             user_id,
             limit_id,
@@ -1353,9 +1372,10 @@ pub async fn moderator_profile(State(app): State<Arc<AppState>>, Path((gid, uid)
     .await
     .map_err(db_error)?;
 
-    let hits: Vec<(String, String, String, Option<String>, Option<String>, bool, i32, Vec<String>, DateTime<Utc>)> = sqlx::query_as(
+    type HitRow = (String, String, String, Option<String>, Option<String>, bool, i32, Vec<String>, DateTime<Utc>, Option<DateTime<Utc>>, Option<String>);
+    let hits: Vec<HitRow> = sqlx::query_as(
         "SELECT p.id, p.limit_id, COALESCE(l.limit_name, 'Deleted limit'), l.limit_action, p.action_taken, p.dry_run,
-                COALESCE(cardinality(p.cause), 0), p.notes, p.created_at
+                COALESCE(cardinality(p.cause), 0), p.notes, p.created_at, p.released_at, p.released_by
          FROM past_hit_limits p LEFT JOIN limits l ON l.limit_id = p.limit_id
          WHERE p.guild_id = $1 AND p.user_id = $2 ORDER BY p.created_at DESC LIMIT 25",
     )
@@ -1395,7 +1415,9 @@ pub async fn moderator_profile(State(app): State<Arc<AppState>>, Path((gid, uid)
             .collect(),
         hits: hits
             .into_iter()
-            .map(|(id, limit_id, limit_name, action, action_taken, dry_run, cause_count, notes, created_at)| HitView {
+            .map(|(id, limit_id, limit_name, action, action_taken, dry_run, cause_count, notes, created_at, released_at, released_by)| HitView {
+                released_at: released_at.map(|t| t.to_rfc3339()),
+                released_by,
                 user_name: user_name.clone(),
                 action_label: action.as_deref().map(limit_action_label),
                 action_taken,
@@ -1414,4 +1436,30 @@ pub async fn moderator_profile(State(app): State<Arc<AppState>>, Path((gid, uid)
         whitelisted,
         user_id: u,
     }))
+}
+
+pub async fn add_responder(
+    State(app): State<Arc<AppState>>,
+    Path(gid): Path<GuildId>,
+    headers: HeaderMap,
+    Json(body): Json<EntityBody>,
+) -> ApiResult<Done> {
+    let actor = authorize_guild(&app, &headers, gid).await?;
+    require_setup(&app, gid).await?;
+    crate::access::add_responder(&app.pool, gid, &body.id, &body.kind, actor).await?;
+    log_change(&app, gid, actor, "responder_added", format!("Added {} as a responder", mention(&body.kind, &body.id))).await;
+    done("Responder added")
+}
+
+pub async fn remove_responder(State(app): State<Arc<AppState>>, Path((gid, entity_id)): Path<(GuildId, String)>, headers: HeaderMap) -> ApiResult<Done> {
+    let actor = authorize_guild(&app, &headers, gid).await?;
+    crate::access::remove_responder(&app.pool, gid, &entity_id).await?;
+    log_change(&app, gid, actor, "responder_removed", format!("Removed `{}` as a responder", entity_id)).await;
+    done("Responder removed")
+}
+
+pub async fn release_hit(State(app): State<Arc<AppState>>, Path((gid, hid)): Path<(GuildId, String)>, headers: HeaderMap) -> ApiResult<Done> {
+    let actor = authorize_guild(&app, &headers, gid).await?;
+    let outcome = protect::release_hit(Bot::from_cache_http(&app.cache_http), &app.pool, gid, &hid, actor, "dashboard").await?;
+    done(outcome)
 }

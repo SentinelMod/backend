@@ -44,6 +44,13 @@ pub fn tasks() -> Vec<Task> {
             run: Box::new(move |ctx| maintenance::omniplex_stats(ctx).boxed()),
         },
         Task {
+            name: "Directory Stats",
+            description: "Post the server count to top.gg, discordbotlist.com and discord.bots.gg",
+            enabled: true,
+            duration: std::time::Duration::from_secs(1800),
+            run: Box::new(move |ctx| maintenance::directory_stats(ctx).boxed()),
+        },
+        Task {
             name: "Anti-scam Sync",
             description: "Refresh the scam domain list and re-sync anti-scam AutoMod rules",
             enabled: true,
