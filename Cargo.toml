@@ -24,7 +24,7 @@ futures-util = "0.3"
 indexmap = { version = "1.9.1", features = ["serde"] }
 strum = "0.24"
 strum_macros = "0.24"
-rand = "0.8"
+rand = "0.10"
 axum = "0.6"
 axum-macros = "0.3"
 nonmax = "0.5"
